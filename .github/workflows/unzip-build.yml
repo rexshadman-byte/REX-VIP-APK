@@ -1,0 +1,93 @@
+name: Unzip and Build APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "upload.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip upload.zip into repo
+        run: |
+          if [ ! -f upload.zip ]; then
+            echo "upload.zip নেই, শুধু বিল্ড হবে"
+            exit 0
+          fi
+          CFG=app/src/main/java/com/rexshadman/vipglory/Config.kt
+          # এই repo-র নামই অ্যাপের Config.kt-তে বসবে — হাতে বদলাতে হবে না
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY##*/}"
+          rm -rf /tmp/up && mkdir -p /tmp/up
+          unzip -q -o upload.zip -d /tmp/up
+          SRC=/tmp/up
+          if [ ! -f "$SRC/settings.gradle" ]; then
+            d=$(find /tmp/up -maxdepth 3 -name settings.gradle -printf '%h\n' | head -1)
+            if [ -n "$d" ]; then SRC="$d"; fi
+          fi
+          # workflow ফাইল আর release ফোল্ডার ছোঁয়া হবে না
+          rm -rf "$SRC/.github" "$SRC/release"
+          cp -a "$SRC"/. .
+          sed -i "s|const val OWNER = \"[^\"]*\"|const val OWNER = \"$OWNER\"|" "$CFG"
+          sed -i "s|const val REPO = \"[^\"]*\"|const val REPO = \"$REPO\"|" "$CFG"
+          rm -f upload.zip
+          git config user.name "rex-bot"
+          git config user.email "rex-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Update from upload.zip" || echo "কোনো বদল নেই"
+          git push
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/rex.jks"
+            echo "REX_KEYSTORE=$RUNNER_TEMP/rex.jks" >> "$GITHUB_ENV"
+            echo "Using custom keystore"
+          else
+            echo "No KEYSTORE_BASE64 secret — using default debug key"
+          fi
+
+      - name: Build APK
+        env:
+          REX_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          REX_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          REX_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleDebug --stacktrace
+
+      # জিপ ছাড়া সরাসরি APK: repo-র Releases পাতা থেকে নামানো যাবে
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk REX.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest REX.apk --target main --title "REX APK (latest)" --notes "Build #${{ github.run_number }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: REX-APK
+          path: app/build/outputs/apk/debug/*.apk
